@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+# Pull every git repository below a directory. Must stay compatible with Bash 3.2 (macOS).
+set -uo pipefail
+
+VERSION="0.1.0"
+
+usage() {
+  cat <<'USAGE'
+Pull every git repository found below the current directory.
+
+Usage: git-pull-all [options] [directory] [-- <git pull options>]
+
+Options:
+  -d, --depth <n>  How many directory levels to search (default: 1)
+  -j, --jobs <n>   How many repositories to pull at once (default: 8)
+  -h, --help       Show this help
+  -V, --version    Show the version
+
+Repositories are pulled with --no-rebase --ff-only, so no commits are created
+or rewritten. Options after -- replace these, for example:
+  git-pull-all -- --rebase --autostash
+
+Repositories with a detached HEAD or no upstream branch are skipped.
+The exit status is 1 if any pull failed and 2 for invalid usage.
+USAGE
+}
+
+die() {
+  printf 'git-pull-all: %s\n' "$1" >&2
+  exit 2
+}
+
+# Print the repositories below $1, at most $2 levels deep, separated by NUL.
+find_repos() {
+  local dir
+  for dir in "${1%/}"/*/; do
+    dir="${dir%/}"
+    [ "${dir##*/}" = ".git" ] && continue
+    if [ -e "$dir/.git" ]; then
+      printf '%s\0' "$dir"
+    elif [ "$2" -gt 1 ]; then
+      find_repos "$dir" $(($2 - 1))
+    fi
+  done
+}
+
+# report <status> <colour> <symbol> <message> [details]
+# Written with a single printf so that lines from parallel workers do not mix.
+report() {
+  local details=""
+  : >"$(mktemp "$state/$1.XXXXXX")"
+  [ -n "${5:-}" ] && details=$'\n'"$(printf '%s\n' "$5" | sed 's/^/    /')"
+  if [ -n "${GIT_PULL_ALL_COLOR:-}" ]; then
+    printf '\033[%sm%s\033[0m %s  %s%s\n' "$2" "$3" "$name" "$4" "$details"
+  else
+    printf '%s %s  %s%s\n' "$3" "$name" "$4" "$details"
+  fi
+}
+
+# Worker: pull_repo <state dir> <root> <git pull options...> <repository>
+pull_repo() {
+  local state="$1" root="$2" repo="${!#}" name parent branch common lock before after output count
+  shift 2
+  set -- "${@:1:$#-1}"
+  name="${repo#"${root%/}"/}"
+
+  # Never let git climb into a parent repository when .git here is broken.
+  parent="$(cd "$repo/.." && pwd -P)"
+  export GIT_CEILING_DIRECTORIES="$parent"
+  if ! cd "$repo" || ! common="$(git rev-parse --git-common-dir 2>&1)"; then
+    report failed 31 '✗' 'not a usable repository' "${common:-}"
+    return
+  fi
+
+  if ! branch="$(git symbolic-ref --quiet --short HEAD)"; then
+    report skipped 33 '-' 'skipped: detached HEAD'
+    return
+  fi
+  if ! git config --get "branch.$branch.merge" >/dev/null; then
+    report skipped 33 '-' "skipped: $branch has no upstream"
+    return
+  fi
+
+  # Without this, an SSH prompt from a parallel worker would block unnoticed.
+  if [ -z "${GIT_SSH_COMMAND:-}${GIT_SSH:-}" ] && ! git config --get core.sshCommand >/dev/null; then
+    export GIT_SSH_COMMAND="ssh -o BatchMode=yes"
+  fi
+
+  # Worktrees of one repository share refs, so they must not fetch at the same time.
+  lock="$state/lock-$(cd "$common" && pwd -P | cksum | tr ' ' '-')"
+  until mkdir "$lock" 2>/dev/null; do
+    [ -d "$state" ] || return
+    sleep 0.1
+  done
+  before="$(git rev-parse --verify --quiet HEAD)"
+  if output="$(git pull --quiet "$@" 2>&1 </dev/null)"; then
+    after="$(git rev-parse --verify --quiet HEAD)"
+    if [ "$before" = "$after" ]; then
+      report current 2 '=' "$branch  up to date"
+    elif [ -z "$before" ]; then
+      report updated 32 '✓' "$branch  updated"
+    else
+      count="$(git rev-list --count "$before..$after")"
+      report updated 32 '✓' "$branch  ${before:0:7}..${after:0:7} (+$count)"
+    fi
+  else
+    report failed 31 '✗' "$branch  pull failed" "$output"
+  fi
+  rmdir "$lock"
+}
+
+count_state() {
+  find "$state" -name "$1.*" | wc -l | tr -d ' '
+}
+
+main() {
+  local depth=1 jobs=8 root="" total failed
+  # --no-rebase: a configured rebase would refuse to run with any uncommitted change.
+  local pull_options
+  pull_options=(--no-rebase --ff-only)
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -h | --help) usage; exit 0 ;;
+      -V | --version) echo "git-pull-all $VERSION"; exit 0 ;;
+      -d | --depth | -j | --jobs)
+        [[ "${2:-}" =~ ^[1-9][0-9]{0,3}$ ]] || die "$1 needs a positive number"
+        case "$1" in
+          -d | --depth) depth="$2" ;;
+          *) jobs="$2" ;;
+        esac
+        shift 2
+        ;;
+      --)
+        shift
+        [ $# -gt 0 ] && pull_options=("$@")
+        break
+        ;;
+      -*) die "unknown option: $1 (see git-pull-all -h)" ;;
+      *)
+        [ -z "$root" ] || die "only one directory can be given"
+        root="$1"
+        shift
+        ;;
+    esac
+  done
+
+  command -v git >/dev/null || die "git is not installed"
+  root="$(CDPATH='' cd -- "${root:-.}" 2>/dev/null && pwd)" || die "cannot open the directory"
+
+  # Inherited repository settings would redirect every pull to the same repository.
+  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_PREFIX
+  export GIT_TERMINAL_PROMPT=0
+  if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    export GIT_PULL_ALL_COLOR=1
+  else
+    unset GIT_PULL_ALL_COLOR
+  fi
+
+  state="$(mktemp -d "${TMPDIR:-/tmp}/git-pull-all.XXXXXX")" || exit 1
+  trap 'rm -rf "$state"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  shopt -s nullglob dotglob
+  find_repos "$root" "$depth" >"$state/repos"
+  total="$(tr -dc '\0' <"$state/repos" | wc -c | tr -d ' ')"
+  if [ "$total" -eq 0 ]; then
+    echo "No git repositories found in $root"
+    exit 0
+  fi
+
+  xargs -0 -n 1 -P "$jobs" "$BASH" "${BASH_SOURCE[0]}" __pull "$state" "$root" "${pull_options[@]}" \
+    <"$state/repos" || exit 1
+
+  failed="$(count_state failed)"
+  printf '\n%s repositories: %s updated, %s up to date, %s skipped, %s failed\n' \
+    "$total" "$(count_state updated)" "$(count_state current)" "$(count_state skipped)" "$failed"
+  [ "$failed" -eq 0 ]
+}
+
+if [ "${1:-}" = "__pull" ]; then
+  shift
+  pull_repo "$@"
+  exit 0
+fi
+main "$@"
